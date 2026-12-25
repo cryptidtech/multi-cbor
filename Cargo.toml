@@ -1,6 +1,6 @@
 [package]
 name = "multi-cbor"
-version = "0.2.0"
+version = "0.3.0"
 authors = [
     "Pyfisch <pyfisch@posteo.org>",
     "Steven Fackler <sfackler@gmail.com>",
@@ -95,10 +95,12 @@ path = "tests/dos_protection.rs"
 [[example]]
 name = "tags"
 path = "examples/tags.rs"
+required-features = ["std"]
 
 [[example]]
 name = "readme"
 path = "examples/readme.rs"
+required-features = ["std"]
 
 [lints.clippy]
 pedantic = { level = "warn", priority = -1 }

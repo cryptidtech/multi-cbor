@@ -7,7 +7,7 @@
 //! this to your `Cargo.toml`:
 //! ```toml
 //! [dependencies]
-//! multi_cbor = "0.1"
+//! multi_cbor = "0.3"
 //! ```
 //!
 //! [DAG-CBOR]: https://github.com/ipld/carbites/blob/main/dag-cbor.md
@@ -210,7 +210,7 @@
 //! ``` toml
 //! [dependencies]
 //! serde = { version = "1.0", default-features = false }
-//! multi_cbor = { version = "0.1", default-features = false }
+//! multi_cbor = { version = "0.3", default-features = false }
 //! ```
 //!
 //! Without the `std` feature the functions [`from_reader`], [`from_slice`], [`to_vec`], and [`to_writer`]

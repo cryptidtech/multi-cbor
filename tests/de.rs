@@ -5,7 +5,9 @@
 #[macro_use]
 extern crate serde_derive;
 
+use multi_cbor::config::DeserializerConfig;
 use multi_cbor::de;
+use multi_cbor::Deserializer;
 
 #[test]
 fn test_str() {
@@ -41,8 +43,13 @@ fn test_indefinite_object() {
         b: [u64; 2],
     }
     let expected = Foo { a: 1, b: [2, 3] };
-    let actual: Foo =
-        de::from_slice_with_scratch(b"\xbfaa\x01ab\x9f\x02\x03\xff\xff", &mut []).unwrap();
+    // Indefinite lengths are non-canonical; parse with the lenient
+    // configuration that restores the 0.2.0 acceptance.
+    let actual: Foo = serde::Deserialize::deserialize(
+        &mut Deserializer::from_slice_with_scratch(b"\xbfaa\x01ab\x9f\x02\x03\xff\xff", &mut [])
+            .config(DeserializerConfig::lenient()),
+    )
+    .unwrap();
     assert_eq!(expected, actual);
 }
 
@@ -50,9 +57,21 @@ fn test_indefinite_object() {
 mod std_tests {
     use std::collections::BTreeMap;
 
+    use multi_cbor::config::DeserializerConfig;
     use multi_cbor::value::Value;
     use multi_cbor::{de, error, to_vec, Deserializer};
     use serde::de as serde_de;
+
+    /// Deserializes in lenient (0.2.0) mode; the indefinite-length and
+    /// non-minimal fixtures below exercise the pre-0.3.0 decoding paths.
+    fn parse_lenient<'a, T>(slice: &'a [u8]) -> error::Result<T>
+    where
+        T: serde_de::Deserialize<'a>,
+    {
+        let mut deserializer =
+            Deserializer::from_slice(slice).config(DeserializerConfig::lenient());
+        serde_de::Deserialize::deserialize(&mut deserializer)
+    }
 
     #[test]
     fn test_string1() {
@@ -159,7 +178,7 @@ mod std_tests {
 
     #[test]
     fn test_indefinite_object() {
-        let value: error::Result<Value> = de::from_slice(b"\xbfaa\x01ab\x9f\x02\x03\xff\xff");
+        let value: error::Result<Value> = parse_lenient(b"\xbfaa\x01ab\x9f\x02\x03\xff\xff");
         let mut object = BTreeMap::new();
         object.insert(Value::Text("a".to_owned()), Value::Integer(1));
         object.insert(
@@ -171,7 +190,7 @@ mod std_tests {
 
     #[test]
     fn test_indefinite_list() {
-        let value: error::Result<Value> = de::from_slice(b"\x9f\x01\x02\x03\xff");
+        let value: error::Result<Value> = parse_lenient(b"\x9f\x01\x02\x03\xff");
         assert_eq!(
             value.unwrap(),
             Value::Array(vec![
@@ -185,7 +204,7 @@ mod std_tests {
     #[test]
     fn test_indefinite_string() {
         let value: error::Result<Value> =
-            de::from_slice(b"\x7f\x65Mary \x64Had \x62a \x67Little \x60\x64Lamb\xff");
+            parse_lenient(b"\x7f\x65Mary \x64Had \x62a \x67Little \x60\x64Lamb\xff");
         assert_eq!(
             value.unwrap(),
             Value::Text("Mary Had a Little Lamb".to_owned())
@@ -194,17 +213,26 @@ mod std_tests {
 
     #[test]
     fn test_indefinite_byte_string() {
-        let value: error::Result<Value> = de::from_slice(b"\x5f\x42\x01\x23\x42\x45\x67\xff");
+        let value: error::Result<Value> = parse_lenient(b"\x5f\x42\x01\x23\x42\x45\x67\xff");
         assert_eq!(value.unwrap(), Value::Bytes(b"\x01#Eg".to_vec()));
     }
 
     #[test]
     fn test_multiple_indefinite_strings() {
         let input = b"\x82\x7f\x65Mary \x64Had \x62a \x67Little \x60\x64Lamb\xff\x5f\x42\x01\x23\x42\x45\x67\xff";
-        check_multiple_indefinite_strings(de::from_slice(input));
-        check_multiple_indefinite_strings(de::from_mut_slice(input.to_vec().as_mut()));
+        check_multiple_indefinite_strings(parse_lenient(input));
+        let mut mutcopy = input.to_vec();
+        check_multiple_indefinite_strings({
+            let mut deserializer = Deserializer::from_mut_slice(mutcopy.as_mut())
+                .config(DeserializerConfig::lenient());
+            serde_de::Deserialize::deserialize(&mut deserializer)
+        });
         let mut buf = [0u8; 64];
-        check_multiple_indefinite_strings(de::from_slice_with_scratch(input, &mut buf));
+        check_multiple_indefinite_strings({
+            let mut deserializer = Deserializer::from_slice_with_scratch(input, &mut buf)
+                .config(DeserializerConfig::lenient());
+            serde_de::Deserialize::deserialize(&mut deserializer)
+        });
     }
     fn check_multiple_indefinite_strings(value: error::Result<Value>) {
         // This assures that buffer rewinding in infinite buffers works as intended.
@@ -286,7 +314,11 @@ mod std_tests {
     // but it parses to a cbor value.
     fn test_kietaub_file() {
         let file = include_bytes!("kietaub.cbor");
-        let value_result: error::Result<Value> = de::from_slice(file);
+        // The file uses overlong integer heads, so it needs the lenient
+        // (non-canonical) configuration.
+        let mut deserializer = Deserializer::from_slice(file).config(DeserializerConfig::lenient());
+        let value_result: error::Result<Value> =
+            serde_de::Deserialize::deserialize(&mut deserializer);
         value_result.unwrap();
     }
 
@@ -315,7 +347,7 @@ mod std_tests {
     #[test]
     fn test_variable_length_map() {
         let slice = b"\xbf\x67\x6d\x65\x73\x73\x61\x67\x65\x64\x70\x6f\x6e\x67\xff";
-        let value: Value = de::from_slice(slice).unwrap();
+        let value: Value = parse_lenient(slice).unwrap();
         let mut map = BTreeMap::new();
         map.insert(
             Value::Text("message".to_string()),
@@ -366,15 +398,20 @@ mod std_tests {
             12, // neither new element nor end marker
         ];
         for end_of_slice in indices {
-            let mut it = Deserializer::from_slice(&slice[..*end_of_slice]).into_iter::<Value>();
+            let mut it = Deserializer::from_slice(&slice[..*end_of_slice])
+                .config(DeserializerConfig::lenient())
+                .into_iter::<Value>();
             assert!(it.next().unwrap().unwrap_err().is_eof());
 
             let mut mutcopy = slice[..*end_of_slice].to_vec();
-            let mut it = Deserializer::from_mut_slice(mutcopy.as_mut()).into_iter::<Value>();
+            let mut it = Deserializer::from_mut_slice(mutcopy.as_mut())
+                .config(DeserializerConfig::lenient())
+                .into_iter::<Value>();
             assert!(it.next().unwrap().unwrap_err().is_eof());
 
             let mut buf = [0u8; 64];
             let mut it = Deserializer::from_slice_with_scratch(&slice[..*end_of_slice], &mut buf)
+                .config(DeserializerConfig::lenient())
                 .into_iter::<Value>();
             assert!(it.next().unwrap().unwrap_err().is_eof());
         }
@@ -394,7 +431,10 @@ mod std_tests {
     where
         T: serde_de::Deserialize<'a>,
     {
-        let mut deserializer = Deserializer::from_slice(slice);
+        // The legacy enum-format fixtures below use overlong integer heads
+        // and indefinite lengths, so parse in lenient (0.2.0) mode.
+        let mut deserializer =
+            Deserializer::from_slice(slice).config(DeserializerConfig::lenient());
         let value = serde_de::Deserialize::deserialize(&mut deserializer)?;
         let rest = &slice[deserializer.byte_offset()..];
 
@@ -471,7 +511,8 @@ mod std_tests {
     where
         T: serde_de::Deserialize<'a>,
     {
-        let deserializer = Deserializer::from_slice(slice);
+        // See `from_slice_stream`: legacy format fixtures parse in lenient mode.
+        let deserializer = Deserializer::from_slice(slice).config(DeserializerConfig::lenient());
         let deserializer = if options.packed {
             deserializer
         } else {
@@ -745,8 +786,19 @@ mod std_tests {
         // 17(17(17(17(17(17(17(17(17(17(17(17(17(17(17(17(17(17(...
         // This causes deep recursion in the decoder and may
         // exhaust the stack and therfore result in a stack overflow.
-        let input = vec![0xd1; 1000];
-        let err = multi_cbor::from_slice::<multi_cbor::Value>(&input).expect_err("recursion limit");
-        assert!(err.is_syntax());
+        // The recursion guard caps the nesting at the configured depth, but
+        // the debug-build frames of the guard path no longer fit the
+        // default libtest thread stack, so run on a dedicated larger one.
+        std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(|| {
+                let input = vec![0xd1; 1000];
+                let err = multi_cbor::from_slice::<multi_cbor::Value>(&input)
+                    .expect_err("recursion limit");
+                assert!(err.is_syntax());
+            })
+            .expect("test thread spawns")
+            .join()
+            .expect("test thread completes");
     }
 }

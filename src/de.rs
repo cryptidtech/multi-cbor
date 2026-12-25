@@ -135,6 +135,8 @@ pub struct Deserializer<R> {
     accept_packed: bool,
     accept_standard_enums: bool,
     accept_legacy_enums: bool,
+    remaining_elements: usize,
+    total_input: usize,
 }
 
 #[cfg(feature = "std")]
@@ -186,6 +188,10 @@ where
     pub fn new(read: R) -> Self {
         let config = DeserializerConfig::default();
         let remaining_depth = config.get_max_recursion_depth();
+        let remaining_elements = match config.get_max_total_elements() {
+            Some(limit) => limit,
+            None => usize::MAX,
+        };
         Self {
             read,
             remaining_depth,
@@ -194,6 +200,8 @@ where
             accept_packed: true,
             accept_standard_enums: true,
             accept_legacy_enums: true,
+            remaining_elements,
+            total_input: 0,
         }
     }
 
@@ -213,6 +221,10 @@ where
     #[must_use]
     pub const fn config(mut self, config: DeserializerConfig) -> Self {
         self.remaining_depth = config.get_max_recursion_depth();
+        self.remaining_elements = match config.get_max_total_elements() {
+            Some(limit) => limit,
+            None => usize::MAX,
+        };
         self.config = config;
         self
     }
@@ -284,6 +296,86 @@ where
         Error::syntax(reason, offset)
     }
 
+    /// Acquires a buffer of the declared `len` bytes.
+    ///
+    /// Called before any data of an attacker-chosen length is read or
+    /// buffered: checks the per-item `max_bytes_len` cap and the cumulative
+    /// `max_total_input` budget, then accounts the bytes consumed.
+    fn take_input(&mut self, len: usize) -> Result<()> {
+        if let Some(max) = self.config.get_max_bytes_len() {
+            if len > max {
+                return Err(self.error(ErrorCode::BytesLenLimitExceeded));
+            }
+        }
+        if let Some(max) = self.config.get_max_total_input() {
+            if self.total_input.saturating_add(len) > max {
+                return Err(self.error(ErrorCode::TotalInputLimitExceeded));
+            }
+        }
+        self.total_input = self.total_input.saturating_add(len);
+        Ok(())
+    }
+
+    /// Consumes one element of the aggregate element budget.
+    ///
+    /// Called for every element pulled from an array or map so that
+    /// deeply nested containers cannot multiply the per-container limits
+    /// into an unbounded total.
+    fn spend_element(&mut self) -> Result<()> {
+        if self.remaining_elements == 0 {
+            return Err(self.error(ErrorCode::ElementBudgetExceeded));
+        }
+        self.remaining_elements -= 1;
+        Ok(())
+    }
+
+    /// Rejects an integer, length, or tag argument encoded in a one-byte
+    /// head when its value would have fit in the inline head (RFC 8949
+    /// §4.2.1), and in wider heads when it would have fit in the narrower
+    /// one. Only active for the canonical configuration.
+    fn require_minimal_u8(&self, value: u8) -> Result<()> {
+        if self.config.get_canonical() && value < 24 {
+            return Err(self.error(ErrorCode::NonMinimalEncoding));
+        }
+        Ok(())
+    }
+
+    /// Rejects a two-byte-head integer, length, or tag argument that fits in
+    /// a shorter head. Only active for the canonical configuration.
+    fn require_minimal_u16(&self, value: u16) -> Result<()> {
+        if self.config.get_canonical() && value < 0x100 {
+            return Err(self.error(ErrorCode::NonMinimalEncoding));
+        }
+        Ok(())
+    }
+
+    /// Rejects a four-byte-head integer, length, or tag argument that fits in
+    /// a shorter head. Only active for the canonical configuration.
+    fn require_minimal_u32(&self, value: u32) -> Result<()> {
+        if self.config.get_canonical() && value < 0x1_0000 {
+            return Err(self.error(ErrorCode::NonMinimalEncoding));
+        }
+        Ok(())
+    }
+
+    /// Rejects an eight-byte-head integer, length, or tag argument that fits
+    /// in a shorter head. Only active for the canonical configuration.
+    fn require_minimal_u64(&self, value: u64) -> Result<()> {
+        if self.config.get_canonical() && value < 0x1_0000_0000 {
+            return Err(self.error(ErrorCode::NonMinimalEncoding));
+        }
+        Ok(())
+    }
+
+    /// Rejects indefinite-length items for the canonical configuration,
+    /// which requires definite lengths (RFC 8949 §4.2.2).
+    fn forbid_indefinite(&self) -> Result<()> {
+        if self.config.get_canonical() {
+            return Err(self.error(ErrorCode::IndefiniteLengthForbidden));
+        }
+        Ok(())
+    }
+
     fn parse_u8(&mut self) -> Result<u8> {
         match self.next()? {
             Some(byte) => Ok(byte),
@@ -316,6 +408,7 @@ where
     where
         V: de::Visitor<'de>,
     {
+        self.take_input(len)?;
         match self.read.read(len)? {
             EitherLifetime::Long(buf) => visitor.visit_borrowed_bytes(buf),
             EitherLifetime::Short(buf) => visitor.visit_bytes(buf),
@@ -326,25 +419,40 @@ where
     where
         V: de::Visitor<'de>,
     {
+        self.forbid_indefinite()?;
         self.read.clear_buffer();
         loop {
             let byte = self.parse_u8()?;
             let len = match byte {
                 0x40..=0x57 => byte as usize - 0x40,
-                0x58 => self.parse_u8()? as usize,
-                0x59 => self.parse_u16()? as usize,
-                0x5a => self.parse_u32()? as usize,
+                0x58 => {
+                    let len = self.parse_u8()?;
+                    self.require_minimal_u8(len)?;
+                    len as usize
+                }
+                0x59 => {
+                    let len = self.parse_u16()?;
+                    self.require_minimal_u16(len)?;
+                    len as usize
+                }
+                0x5a => {
+                    let len = self.parse_u32()?;
+                    self.require_minimal_u32(len)?;
+                    len as usize
+                }
                 0x5b => {
                     let len = self.parse_u64()?;
                     if len > usize::MAX as u64 {
                         return Err(self.error(ErrorCode::LengthOutOfRange));
                     }
+                    self.require_minimal_u64(len)?;
                     len as usize
                 }
                 0xff => break,
                 _ => return Err(self.error(ErrorCode::UnexpectedCode)),
             };
 
+            self.take_input(len)?;
             self.read.read_to_buffer(len)?;
         }
 
@@ -369,6 +477,7 @@ where
     where
         V: de::Visitor<'de>,
     {
+        self.take_input(len)?;
         if let Some(offset) = self.read.offset().checked_add(len as u64) {
             match self.read.read(len)? {
                 EitherLifetime::Long(buf) => {
@@ -393,25 +502,40 @@ where
     where
         V: de::Visitor<'de>,
     {
+        self.forbid_indefinite()?;
         self.read.clear_buffer();
         loop {
             let byte = self.parse_u8()?;
             let len = match byte {
                 0x60..=0x77 => byte as usize - 0x60,
-                0x78 => self.parse_u8()? as usize,
-                0x79 => self.parse_u16()? as usize,
-                0x7a => self.parse_u32()? as usize,
+                0x78 => {
+                    let len = self.parse_u8()?;
+                    self.require_minimal_u8(len)?;
+                    len as usize
+                }
+                0x79 => {
+                    let len = self.parse_u16()?;
+                    self.require_minimal_u16(len)?;
+                    len as usize
+                }
+                0x7a => {
+                    let len = self.parse_u32()?;
+                    self.require_minimal_u32(len)?;
+                    len as usize
+                }
                 0x7b => {
                     let len = self.parse_u64()?;
                     if len > usize::MAX as u64 {
                         return Err(self.error(ErrorCode::LengthOutOfRange));
                     }
+                    self.require_minimal_u64(len)?;
                     len as usize
                 }
                 0xff => break,
                 _ => return Err(self.error(ErrorCode::UnexpectedCode)),
             };
 
+            self.take_input(len)?;
             self.read.read_to_buffer(len)?;
         }
 
@@ -451,13 +575,19 @@ where
     where
         F: FnOnce(&mut Self) -> Result<T>,
     {
-        self.remaining_depth -= 1;
-        if self.remaining_depth == 0 {
-            return Err(self.error(ErrorCode::RecursionLimitExceeded));
+        // A depth budget of zero rejects the first container instead of
+        // underflowing, and the decremented budget is restored after the
+        // container completes.
+        match self.remaining_depth.checked_sub(1) {
+            Some(0) => Err(self.error(ErrorCode::RecursionLimitExceeded)),
+            Some(depth) => {
+                self.remaining_depth = depth;
+                let r = f(self);
+                self.remaining_depth += 1;
+                r
+            }
+            None => Err(self.error(ErrorCode::RecursionLimitExceeded)),
         }
-        let r = f(self);
-        self.remaining_depth += 1;
-        r
     }
 
     fn parse_array<V>(&mut self, mut len: usize, visitor: V) -> Result<V::Value>
@@ -486,6 +616,7 @@ where
     where
         V: de::Visitor<'de>,
     {
+        self.forbid_indefinite()?;
         let max_iterations = self.config.get_max_indefinite_iterations();
         self.recursion_checked(|de| {
             let value = visitor.visit_seq(IndefiniteSeqAccess {
@@ -515,6 +646,12 @@ where
         let accept_packed = self.accept_packed;
         let accept_named = self.accept_named;
         self.recursion_checked(|de| {
+            // Under the canonical configuration map keys destined for the
+            // `Value` type must arrive without duplicates in canonical
+            // order; the guard exposes the mode of the current map to the
+            // `Value` visitor.
+            #[cfg(feature = "std")]
+            let _map_keys = MapKeyGuard::new(de.config.get_canonical());
             let value = visitor.visit_map(MapAccess {
                 de,
                 len: &mut len,
@@ -534,10 +671,15 @@ where
     where
         V: de::Visitor<'de>,
     {
+        self.forbid_indefinite()?;
         let accept_named = self.accept_named;
         let accept_packed = self.accept_packed;
         let max_iterations = self.config.get_max_indefinite_iterations();
         self.recursion_checked(|de| {
+            // See `parse_map`: the guard exposes the canonical-key mode to
+            // the `Value` visitor for this map.
+            #[cfg(feature = "std")]
+            let _map_keys = MapKeyGuard::new(de.config.get_canonical());
             let value = visitor.visit_map(IndefiniteMapAccess {
                 de,
                 accept_packed,
@@ -599,6 +741,7 @@ where
     where
         V: de::Visitor<'de>,
     {
+        self.forbid_indefinite()?;
         let max_iterations = self.config.get_max_indefinite_iterations();
         self.recursion_checked(|de| {
             let value = visitor.visit_enum(VariantAccess {
@@ -614,10 +757,6 @@ where
                 None => Err(de.error(ErrorCode::EofWhileParsingArray)),
             }
         })
-    }
-
-    fn parse_f16(&mut self) -> Result<f32> {
-        Ok(f32::from(f16::from_bits(self.parse_u16()?)))
     }
 
     fn parse_f32(&mut self) -> Result<f32> {
@@ -641,18 +780,22 @@ where
             0x00..=0x17 => visitor.visit_u8(byte),
             0x18 => {
                 let value = self.parse_u8()?;
+                self.require_minimal_u8(value)?;
                 visitor.visit_u8(value)
             }
             0x19 => {
                 let value = self.parse_u16()?;
+                self.require_minimal_u16(value)?;
                 visitor.visit_u16(value)
             }
             0x1a => {
                 let value = self.parse_u32()?;
+                self.require_minimal_u32(value)?;
                 visitor.visit_u32(value)
             }
             0x1b => {
                 let value = self.parse_u64()?;
+                self.require_minimal_u64(value)?;
                 visitor.visit_u64(value)
             }
             0x1c..=0x1f => Err(self.error(ErrorCode::UnassignedCode)),
@@ -661,18 +804,22 @@ where
             0x20..=0x37 => visitor.visit_i8(-1 - (byte - 0x20) as i8),
             0x38 => {
                 let value = self.parse_u8()?;
+                self.require_minimal_u8(value)?;
                 visitor.visit_i16(-1 - i16::from(value))
             }
             0x39 => {
                 let value = self.parse_u16()?;
+                self.require_minimal_u16(value)?;
                 visitor.visit_i32(-1 - i32::from(value))
             }
             0x3a => {
                 let value = self.parse_u32()?;
+                self.require_minimal_u32(value)?;
                 visitor.visit_i64(-1 - i64::from(value))
             }
             0x3b => {
                 let value = self.parse_u64()?;
+                self.require_minimal_u64(value)?;
                 if value > i64::MAX as u64 {
                     return visitor.visit_i128(-1 - i128::from(value));
                 }
@@ -684,14 +831,17 @@ where
             0x40..=0x57 => self.parse_bytes(byte as usize - 0x40, visitor),
             0x58 => {
                 let len = self.parse_u8()?;
+                self.require_minimal_u8(len)?;
                 self.parse_bytes(len as usize, visitor)
             }
             0x59 => {
                 let len = self.parse_u16()?;
+                self.require_minimal_u16(len)?;
                 self.parse_bytes(len as usize, visitor)
             }
             0x5a => {
                 let len = self.parse_u32()?;
+                self.require_minimal_u32(len)?;
                 self.parse_bytes(len as usize, visitor)
             }
             0x5b => {
@@ -699,6 +849,7 @@ where
                 if len > usize::MAX as u64 {
                     return Err(self.error(ErrorCode::LengthOutOfRange));
                 }
+                self.require_minimal_u64(len)?;
                 self.parse_bytes(len as usize, visitor)
             }
             0x5c..=0x5e => Err(self.error(ErrorCode::UnassignedCode)),
@@ -708,14 +859,17 @@ where
             0x60..=0x77 => self.parse_str(byte as usize - 0x60, visitor),
             0x78 => {
                 let len = self.parse_u8()?;
+                self.require_minimal_u8(len)?;
                 self.parse_str(len as usize, visitor)
             }
             0x79 => {
                 let len = self.parse_u16()?;
+                self.require_minimal_u16(len)?;
                 self.parse_str(len as usize, visitor)
             }
             0x7a => {
                 let len = self.parse_u32()?;
+                self.require_minimal_u32(len)?;
                 self.parse_str(len as usize, visitor)
             }
             0x7b => {
@@ -723,6 +877,7 @@ where
                 if len > usize::MAX as u64 {
                     return Err(self.error(ErrorCode::LengthOutOfRange));
                 }
+                self.require_minimal_u64(len)?;
                 self.parse_str(len as usize, visitor)
             }
             0x7c..=0x7e => Err(self.error(ErrorCode::UnassignedCode)),
@@ -732,14 +887,17 @@ where
             0x80..=0x97 => self.parse_array(byte as usize - 0x80, visitor),
             0x98 => {
                 let len = self.parse_u8()?;
+                self.require_minimal_u8(len)?;
                 self.parse_array(len as usize, visitor)
             }
             0x99 => {
                 let len = self.parse_u16()?;
+                self.require_minimal_u16(len)?;
                 self.parse_array(len as usize, visitor)
             }
             0x9a => {
                 let len = self.parse_u32()?;
+                self.require_minimal_u32(len)?;
                 self.parse_array(len as usize, visitor)
             }
             0x9b => {
@@ -747,6 +905,7 @@ where
                 if len > usize::MAX as u64 {
                     return Err(self.error(ErrorCode::LengthOutOfRange));
                 }
+                self.require_minimal_u64(len)?;
                 self.parse_array(len as usize, visitor)
             }
             0x9c..=0x9e => Err(self.error(ErrorCode::UnassignedCode)),
@@ -756,14 +915,17 @@ where
             0xa0..=0xb7 => self.parse_map(byte as usize - 0xa0, visitor),
             0xb8 => {
                 let len = self.parse_u8()?;
+                self.require_minimal_u8(len)?;
                 self.parse_map(len as usize, visitor)
             }
             0xb9 => {
                 let len = self.parse_u16()?;
+                self.require_minimal_u16(len)?;
                 self.parse_map(len as usize, visitor)
             }
             0xba => {
                 let len = self.parse_u32()?;
+                self.require_minimal_u32(len)?;
                 self.parse_map(len as usize, visitor)
             }
             0xbb => {
@@ -771,6 +933,7 @@ where
                 if len > usize::MAX as u64 {
                     return Err(self.error(ErrorCode::LengthOutOfRange));
                 }
+                self.require_minimal_u64(len)?;
                 self.parse_map(len as usize, visitor)
             }
             0xbc..=0xbe => Err(self.error(ErrorCode::UnassignedCode)),
@@ -783,18 +946,22 @@ where
             }
             0xd8 => {
                 let tag = self.parse_u8()?;
+                self.require_minimal_u8(tag)?;
                 self.handle_tagged_value(tag.into(), visitor)
             }
             0xd9 => {
                 let tag = self.parse_u16()?;
+                self.require_minimal_u16(tag)?;
                 self.handle_tagged_value(tag.into(), visitor)
             }
             0xda => {
                 let tag = self.parse_u32()?;
+                self.require_minimal_u32(tag)?;
                 self.handle_tagged_value(tag.into(), visitor)
             }
             0xdb => {
                 let tag = self.parse_u64()?;
+                self.require_minimal_u64(tag)?;
                 self.handle_tagged_value(tag, visitor)
             }
             0xdc..=0xdf => Err(self.error(ErrorCode::UnassignedCode)),
@@ -807,15 +974,41 @@ where
             0xf7 => visitor.visit_unit(),
             0xf8 => Err(self.error(ErrorCode::UnassignedCode)),
             0xf9 => {
-                let value = self.parse_f16()?;
+                let bits = self.parse_u16()?;
+                let value = f32::from(f16::from_bits(bits));
+                // The canonical half-precision NaN is 0x7e00; any other NaN
+                // payload has a canonical form elsewhere.
+                if self.config.get_canonical() && value.is_nan() && bits != 0x7e00 {
+                    return Err(self.error(ErrorCode::NonShortestFloat));
+                }
                 visitor.visit_f32(value)
             }
             0xfa => {
                 let value = self.parse_f32()?;
+                // Canonical floats use the shortest representation: a
+                // single-precision head must carry a value that no
+                // half-precision head can, and NaN belongs only to the
+                // canonical half payload.
+                #[allow(clippy::float_cmp)]
+                if self.config.get_canonical()
+                    && (value.is_nan() || f32::from(f16::from_f32(value)) == value)
+                {
+                    return Err(self.error(ErrorCode::NonShortestFloat));
+                }
                 visitor.visit_f32(value)
             }
             0xfb => {
                 let value = self.parse_f64()?;
+                // Canonical floats use the shortest representation: a
+                // double-precision head must carry a value no single- or
+                // half-precision head can, and NaN belongs only to the
+                // canonical half payload.
+                #[allow(clippy::float_cmp)]
+                if self.config.get_canonical()
+                    && (value.is_nan() || f64::from(value as f32) == value)
+                {
+                    return Err(self.error(ErrorCode::NonShortestFloat));
+                }
                 visitor.visit_f64(value)
             }
             0xfc..=0xfe => Err(self.error(ErrorCode::UnassignedCode)),
@@ -885,14 +1078,17 @@ where
                     0x80..=0x97 => self.parse_enum(byte as usize - 0x80, visitor),
                     0x98 => {
                         let len = self.parse_u8()?;
+                        self.require_minimal_u8(len)?;
                         self.parse_enum(len as usize, visitor)
                     }
                     0x99 => {
                         let len = self.parse_u16()?;
+                        self.require_minimal_u16(len)?;
                         self.parse_enum(len as usize, visitor)
                     }
                     0x9a => {
                         let len = self.parse_u32()?;
+                        self.require_minimal_u32(len)?;
                         self.parse_enum(len as usize, visitor)
                     }
                     0x9b => {
@@ -900,6 +1096,7 @@ where
                         if len > usize::MAX as u64 {
                             return Err(self.error(ErrorCode::LengthOutOfRange));
                         }
+                        self.require_minimal_u64(len)?;
                         self.parse_enum(len as usize, visitor)
                     }
                     0x9c..=0x9e => Err(self.error(ErrorCode::UnassignedCode)),
@@ -952,6 +1149,45 @@ trait MakeError {
     fn error(&self, code: ErrorCode) -> Error;
 }
 
+// Whether the map currently being deserialized runs under the canonical
+// configuration, exposed to the `Value` visitor: its map keys must then
+// arrive without duplicates and in canonical order.
+#[cfg(feature = "std")]
+thread_local! {
+    static CANONICAL_MAP: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
+}
+
+/// Returns whether the innermost map being deserialized requires canonical
+/// keys. The `Value` deserializer consults this when collecting entries.
+#[cfg(feature = "std")]
+pub(crate) fn canonical_map_mode() -> bool {
+    CANONICAL_MAP.with(core::cell::Cell::get)
+}
+
+/// RAII guard that publishes one map's canonical-key mode and restores the
+/// enclosing mode when the map completes or fails.
+#[cfg(feature = "std")]
+struct MapKeyGuard {
+    previous: bool,
+}
+
+#[cfg(feature = "std")]
+impl MapKeyGuard {
+    fn new(canonical: bool) -> Self {
+        Self {
+            previous: CANONICAL_MAP.with(|cell| cell.replace(canonical)),
+        }
+    }
+}
+
+#[cfg(feature = "std")]
+impl Drop for MapKeyGuard {
+    fn drop(&mut self) {
+        let previous = self.previous;
+        CANONICAL_MAP.with(|cell| cell.set(previous));
+    }
+}
+
 struct SeqAccess<'a, R> {
     de: &'a mut Deserializer<R>,
     len: &'a mut usize,
@@ -972,6 +1208,7 @@ where
         }
         *self.len -= 1;
 
+        self.de.spend_element()?;
         let value = seed.deserialize(&mut *self.de)?;
         Ok(Some(value))
     }
@@ -1019,6 +1256,7 @@ where
             None => return Err(self.de.error(ErrorCode::EofWhileParsingArray)),
         }
 
+        self.de.spend_element()?;
         self.iteration_count += 1;
         let value = seed.deserialize(&mut *self.de)?;
         Ok(Some(value))
@@ -1066,6 +1304,7 @@ where
             _ => {}
         }
 
+        self.de.spend_element()?;
         let value = seed.deserialize(&mut *self.de)?;
         Ok(Some(value))
     }
@@ -1128,6 +1367,7 @@ where
             None => return Err(self.de.error(ErrorCode::EofWhileParsingMap)),
         }
 
+        self.de.spend_element()?;
         self.iteration_count += 1;
         let value = seed.deserialize(&mut *self.de)?;
         Ok(Some(value))

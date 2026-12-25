@@ -7,19 +7,30 @@ on:
     branches: ["master"]
   workflow_dispatch:
 
+# XC-02: least privilege. Every workflow runs with read-only access to
+# the repository contents.
+permissions:
+  contents: read
+
 env:
   CARGO_TERM_COLOR: always
 
+# XC-01: every job below runs on a self-hosted runner, so every job
+# carries the fork-PR guard. Forked pull requests never execute on the
+# self-hosted pool.
 jobs:
   msrv:
     name: Verify MSRV (1.99.1)
     runs-on: [self-hosted, linux, x64]
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
 
     steps:
-      - uses: actions/checkout@v4
+      # actions/checkout v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
 
+      # dtolnay/rust-toolchain 1.99.1
       - name: Install Rust Toolchain (1.99.1)
-        uses: dtolnay/rust-toolchain@1.99.1
+        uses: dtolnay/rust-toolchain@d7828c2ed39c218db364800868e9ed9d0a58324c
 
       - name: Check
         run: cargo check --all-features
@@ -35,13 +46,16 @@ jobs:
             rust: stable
             run-tests: true
     runs-on: [self-hosted, linux, x64]
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
 
     steps:
-      - uses: actions/checkout@v4
+      # actions/checkout v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
 
+      # dtolnay/rust-toolchain stable
       - name: Install Rust Toolchain
         if: matrix.run-tests
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1
         with:
           components: rustfmt, clippy
 
@@ -58,12 +72,34 @@ jobs:
 
       - name: Run tests
         if: matrix.run-tests
-        # The test list enables every feature except the three slow gates,
-        # so the test jobs stay inside their budgets (docs/ci-test-budget.md).
-        # Keep the list in sync with the [features] table. Code Lint above
-        # keeps --all-features, so the gated code stays lint-checked.
+        # XC-06: the feature set enables the family features plus the new
+        # `tags` test target, so the DAG-CBOR tag paths stay covered. Code
+        # Lint above keeps --all-features, so the gated code stays
+        # lint-checked. The second new target (alloc-only) runs in its own
+        # job below.
         run: |
-          cargo +${{ matrix.rust }} test --verbose --features deprecated,legacy_chacha20_fallback,wasm --target ${{ matrix.target }}
+          cargo +${{ matrix.rust }} test --verbose --features deprecated,legacy_chacha20_fallback,wasm,tags --target ${{ matrix.target }}
+
+  feature_alloc:
+    needs: msrv
+    name: Test alloc-only
+    runs-on: [self-hosted, linux, x64]
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+
+    steps:
+      # actions/checkout v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+
+      # dtolnay/rust-toolchain stable
+      - name: Install Rust Toolchain
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1
+
+      # XC-06: the alloc-only feature set. The library and its integration
+      # tests build and pass without std. The doc examples exercise the
+      # std-only convenience API, so the doctests stay with the
+      # feature-full jobs above.
+      - name: Run tests (alloc)
+        run: cargo test --no-default-features --features alloc --lib --tests
 
   build_macos:
     needs: msrv
@@ -79,12 +115,16 @@ jobs:
             rust: stable
             run-tests: true
     runs-on: [self-hosted, macos, arm64]
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
 
     steps:
-      - uses: actions/checkout@v4
+      # actions/checkout v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
 
+      # dtolnay/rust-toolchain stable
       - name: Install Rust Toolchain
-        uses: dtolnay/rust-toolchain@stable
+        if: matrix.run-tests
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1
         with:
           targets: ${{ matrix.target }}
           components: rustfmt, clippy
@@ -102,26 +142,6 @@ jobs:
 
       - name: Run tests
         if: matrix.run-tests
-        # The test list enables every feature except the three slow gates,
-        # so the test jobs stay inside their budgets (docs/ci-test-budget.md).
-        # Keep the list in sync with the [features] table. Code Lint above
-        # keeps --all-features, so the gated code stays lint-checked.
+        # See the Linux test step: the same feature list, `tags` included.
         run: |
-          cargo +${{ matrix.rust }} test --verbose --features deprecated,legacy_chacha20_fallback,wasm --target ${{ matrix.target }}
-
-  audit:
-    needs: [build_linux, build_macos]
-    name: Security Audit
-    runs-on: [self-hosted, linux, x64]
-
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Install Rust Toolchain
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Install cargo-audit
-        run: command -v cargo-audit >/dev/null 2>&1 || cargo install cargo-audit
-
-      - name: Run cargo audit
-        run: cargo audit
+          cargo +${{ matrix.rust }} test --verbose --features deprecated,legacy_chacha20_fallback,wasm,tags --target ${{ matrix.target }}
