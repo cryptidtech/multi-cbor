@@ -52,16 +52,16 @@ Add this to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-multi-cbor = "0.1"
+multi-cbor = "0.3"
 ```
 
 For `no_std` builds:
 
 ```toml
 [dependencies]
-multi-cbor = { version = "0.1", default-features = false }
+multi-cbor = { version = "0.3", default-features = false }
 # Enable alloc to get from_slice and to_vec without std:
-# multi-cbor = { version = "0.1", default-features = false, features = ["alloc"] }
+# multi-cbor = { version = "0.3", default-features = false, features = ["alloc"] }
 ```
 
 MSRV: Rust 1.99 (Edition 2021).
@@ -138,7 +138,7 @@ byte-compatible with upstream `serde_cbor`.
 
 ```toml
 [dependencies]
-multi-cbor = { version = "0.1", features = ["tags"] }
+multi-cbor = { version = "0.3", features = ["tags"] }
 ```
 
 ```rust
@@ -173,7 +173,7 @@ helpers are available. Enable `alloc` to get `from_slice` and `to_vec`. The
 
 ```toml
 [dependencies]
-multi-cbor = { version = "0.1", default-features = false, features = ["alloc"] }
+multi-cbor = { version = "0.3", default-features = false, features = ["alloc"] }
 serde = { version = "1.0", default-features = false, features = ["alloc", "derive"] }
 ```
 

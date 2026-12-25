@@ -11,7 +11,71 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 - Added a macOS build job covering aarch64-apple-darwin and x86_64-apple-darwin on the self-hosted macOS runner pool.
 
+- Added the `Audit` workflow (`cargo audit` and `cargo deny check advisories bans sources`) on a weekly cron, the `Fuzz` workflow with the `fuzz_from_slice` and `fuzz_from_reader` targets on a weekly cron, the `alloc`-only test target, and Dependabot updates for the pinned GitHub Actions.
+
+## [0.3.0] - 2026-12-24
+
+### Security
+
+This release applies the security audit. The deserializer is
+canonical-strict by default; data that used to decode keeps decoding
+through the new `DeserializerConfig::lenient()` preset. See `SECURITY.md`.
+
+- MC-02: the default configuration now rejects non-canonical CBOR:
+  indefinite lengths, overlong integer, length, and tag heads,
+  non-shortest float encodings (half, single, and double), and `Value`
+  maps with duplicate or unsorted keys. The new syntax error codes are
+  `IndefiniteLengthForbidden`, `NonMinimalEncoding`, and
+  `NonShortestFloat`; duplicate and unsorted `Value` map keys report
+  generic errors. `canonical(false)` on a configuration turns the
+  checks off.
+- MC-01: every allocation-sized read checks the new `max_bytes_len`
+  cap (default 8 MiB per byte-string or text item) and the new
+  cumulative `max_total_input` budget (default 64 MiB), on the slice
+  and reader paths alike. Previously the reader path trusted the
+  declared length.
+- MC-04: the new `max_total_elements` budget (default 10,000,000)
+  bounds the aggregate element count one document may spend, so deeply
+  nested containers can no longer multiply the per-container limits;
+  `ElementBudgetExceeded` reports the exhaustion.
+- MC-03: `max_recursion_depth(0)` now reports
+  `RecursionLimitExceeded` instead of underflowing the depth counter.
+- MC-05: the ambient tag state restores the outer tag after an inner
+  tag completes, so sibling values no longer observe a stale tag.
+- MC-06: comparing two `Value`s no longer re-serializes both sides.
+  Ordering is a structural walk pinned to the encoding order
+  (length-first strings, bytes, arrays, and maps; magnitude-first
+  integers; IEEE `total_cmp` floats), so sorting large containers
+  stays linear.
+- MC-09: `Value::cmp` no longer panics on tag values that carry no
+  orderable payload; the internal hidden variant orders strictly last.
+- MC-08: removed the dead `src/cid.rs` module copy.
+- MC-07: added `SECURITY.md`, the `alloc`-only CI test target, the
+  `tags` feature test target, and the fuzz targets. `Error` now
+  implements `core::error::Error` on every feature set, so the
+  alloc-only test build compiles.
+- Updated `serde_json` in the locked development graph to pick up the
+  criterion advisory fixes.
+
+### Breaking changes
+
+While this crate is pre-1.0, the following behaviors changed for all
+callers of the default configuration (0.2.0 default → 0.3.0 default):
+
+- Non-canonical CBOR (indefinite lengths, overlong heads, non-shortest
+  floats, duplicate or unsorted `Value` map keys) is rejected. Use
+  `DeserializerConfig::lenient()` to restore the 0.2.0 acceptance.
+- The default depth preset keeps 128, but `strict()` now sets a
+  1,000-item container limit, a 1 MiB input cap, an 8 MiB byte
+  -string cap, and a 100,000-element budget; `unlimited()` disables
+  the caps and raises the depth to 255 while keeping canonical
+  checking on. Callers of the previous `strict()`/`unlimited()`
+  presets must re-review their budgets.
+- `Value: Ord` is pinned to the encoding order; the previous
+  re-serialization-based comparison is gone.
+
 ## [0.2.0] - 2026-10-08
+
 
 ### Changed
 
