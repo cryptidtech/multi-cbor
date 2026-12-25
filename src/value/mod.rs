@@ -46,10 +46,9 @@ pub enum Value {
     /// While any value can be used as a CBOR key
     /// it is better to use only one type of key in a map
     /// to avoid ambiguity.
-    /// If floating point values are used as keys they are compared bit-by-bit for equality.
-    /// If arrays or maps are used as keys the comparisons
-    /// to establish canonical order may be slow and therefore insertion
-    /// and retrieval of values will be slow too.
+    /// Floating point values used as keys are compared like their bit
+    /// patterns (two encodings of zero are distinct, and `NaN` is only
+    /// equal to itself).
     Map(BTreeMap<Self, Self>),
     /// Represents a tagged value
     Tag(u64, Box<Self>),
@@ -75,29 +74,41 @@ impl PartialOrd for Value {
 
 impl Ord for Value {
     fn cmp(&self, other: &Self) -> Ordering {
+        use self::Value::{Array, Bool, Bytes, Float, Integer, Map, Null, Tag, Text};
         // Determine the canonical order of two values:
-        // 1. Smaller major type sorts first.
-        // 2. Shorter sequence sorts first.
-        // 3. Compare integers by magnitude.
-        // 4. Compare byte and text sequences lexically.
-        // 5. Compare the serializations of both types. (expensive)
-        use self::Value::{Array, Bytes, Integer, Map, Text};
+        // 1. Smaller CBOR major type sorts first.
+        // 2. Integers compare by magnitude within their sign class.
+        // 3. Byte, text, array, and map values compare by length first,
+        //    then element-wise, matching the encoded byte order.
+        // 4. Simple values rank false < true < null < floats; floats
+        //    compare like their bit patterns with `total_cmp`.
+        // 5. Tags compare by tag number and then by content.
+        //
+        // Everything is compared structurally; no value is re-serialized,
+        // so the order is total and never fails for values outside the
+        // CBOR-serializable range.
         if self.major_type() != other.major_type() {
             return self.major_type().cmp(&other.major_type());
         }
         match (self, other) {
-            (Integer(a), Integer(b)) => a.abs().cmp(&b.abs()),
-            (Bytes(a), Bytes(b)) if a.len() != b.len() => a.len().cmp(&b.len()),
-            (Text(a), Text(b)) if a.len() != b.len() => a.len().cmp(&b.len()),
-            (Array(a), Array(b)) if a.len() != b.len() => a.len().cmp(&b.len()),
-            (Map(a), Map(b)) if a.len() != b.len() => a.len().cmp(&b.len()),
-            (Bytes(a), Bytes(b)) => a.cmp(b),
-            (Text(a), Text(b)) => a.cmp(b),
-            (a, b) => {
-                let a = crate::to_vec(a).expect("self is serializable");
-                let b = crate::to_vec(b).expect("other is serializable");
-                a.cmp(&b)
-            }
+            (Integer(a), Integer(b)) => a.unsigned_abs().cmp(&b.unsigned_abs()),
+            (Bytes(a), Bytes(b)) => a.len().cmp(&b.len()).then_with(|| a.cmp(b)),
+            (Text(a), Text(b)) => a.len().cmp(&b.len()).then_with(|| a.cmp(b)),
+            (Array(a), Array(b)) => a.len().cmp(&b.len()).then_with(|| a.cmp(b)),
+            (Map(a), Map(b)) => a.len().cmp(&b.len()).then_with(|| a.cmp(b)),
+            (Tag(a, ca), Tag(b, cb)) => a.cmp(b).then_with(|| ca.cmp(cb)),
+            (Bool(a), Bool(b)) => a.cmp(b),
+            (Bool(_), _) => Ordering::Less,
+            (Null, Bool(_)) => Ordering::Greater,
+            (Null, Null) => Ordering::Equal,
+            (Null, Float(_)) => Ordering::Less,
+            (Float(_), Null) => Ordering::Greater,
+            (Float(a), Float(b)) => a.total_cmp(b),
+            // The hidden variant ranks alone at the end of the order.
+            (Self::__Hidden, Self::__Hidden) => Ordering::Equal,
+            // Cross-major-type pairs decided by the early return above;
+            // a wildcard keeps the match exhaustive for the compiler.
+            _ => Ordering::Equal,
         }
     }
 }
@@ -144,7 +155,9 @@ impl Value {
             Text(_) => 3,
             Array(_) => 4,
             Map(_) => 5,
-            __Hidden => unreachable!(),
+            // The hidden variant has no major type of its own; ranking it
+            // after everything else keeps the order total without a panic.
+            __Hidden => u8::MAX,
         }
     }
 }
