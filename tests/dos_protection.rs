@@ -2,6 +2,11 @@
 //!
 //! These tests verify that the deserializer properly enforces limits to prevent
 //! denial of service attacks via maliciously crafted CBOR data.
+//!
+//! The fixtures below build their CBOR bytes with the std-only `Value`
+//! serialization helpers, so this suite is compiled out under
+//! `--no-default-features --features alloc`.
+#![cfg(feature = "std")]
 
 use multi_cbor::config::DeserializerConfig;
 use multi_cbor::de::Deserializer;
@@ -146,7 +151,11 @@ fn test_map_size_exactly_at_limit() {
 
 #[test]
 fn test_indefinite_array_limit_not_exceeded() {
-    let config = DeserializerConfig::strict().max_indefinite_iterations(100);
+    // The iteration limit only applies to (non-canonical) indefinite
+    // lengths, so switch the canonical check off for this fixture.
+    let config = DeserializerConfig::strict()
+        .canonical(false)
+        .max_indefinite_iterations(100);
     let cbor = create_indefinite_array(50);
 
     let mut de = Deserializer::from_slice(&cbor).config(config);
@@ -159,7 +168,11 @@ fn test_indefinite_array_limit_not_exceeded() {
 
 #[test]
 fn test_indefinite_array_limit_exceeded() {
-    let config = DeserializerConfig::strict().max_indefinite_iterations(100);
+    // See the fixture above: canonical checking must stay off so the
+    // iteration limit is the guard that rejects this input.
+    let config = DeserializerConfig::strict()
+        .canonical(false)
+        .max_indefinite_iterations(100);
     let cbor = create_indefinite_array(1000);
 
     let mut de = Deserializer::from_slice(&cbor).config(config);
@@ -175,7 +188,11 @@ fn test_indefinite_array_limit_exceeded() {
 
 #[test]
 fn test_indefinite_map_limit_not_exceeded() {
-    let config = DeserializerConfig::strict().max_indefinite_iterations(100);
+    // See the array fixture: canonical checking must stay off so the
+    // iteration limit is the guard exercised here.
+    let config = DeserializerConfig::strict()
+        .canonical(false)
+        .max_indefinite_iterations(100);
     let cbor = create_indefinite_map(50);
 
     let mut de = Deserializer::from_slice(&cbor).config(config);
@@ -188,7 +205,11 @@ fn test_indefinite_map_limit_not_exceeded() {
 
 #[test]
 fn test_indefinite_map_limit_exceeded() {
-    let config = DeserializerConfig::strict().max_indefinite_iterations(100);
+    // See the array fixture: canonical checking must stay off so the
+    // iteration limit is the guard that rejects this input.
+    let config = DeserializerConfig::strict()
+        .canonical(false)
+        .max_indefinite_iterations(100);
     let cbor = create_indefinite_map(1000);
 
     let mut de = Deserializer::from_slice(&cbor).config(config);

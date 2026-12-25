@@ -4,8 +4,6 @@ use core::result;
 use serde::de;
 use serde::ser;
 #[cfg(feature = "std")]
-use std::error;
-#[cfg(feature = "std")]
 use std::io;
 
 /// This type represents all possible errors that can occur when serializing or deserializing CBOR
@@ -174,7 +172,13 @@ impl Error {
             | ErrorCode::WrongStructFormat
             | ErrorCode::ArraySizeLimitExceeded
             | ErrorCode::MapSizeLimitExceeded
-            | ErrorCode::IndefiniteIterationLimitExceeded => Category::Syntax,
+            | ErrorCode::IndefiniteIterationLimitExceeded
+            | ErrorCode::BytesLenLimitExceeded
+            | ErrorCode::TotalInputLimitExceeded
+            | ErrorCode::ElementBudgetExceeded
+            | ErrorCode::IndefiniteLengthForbidden
+            | ErrorCode::NonMinimalEncoding
+            | ErrorCode::NonShortestFloat => Category::Syntax,
         }
     }
 
@@ -211,10 +215,10 @@ impl Error {
     }
 }
 
-#[cfg(feature = "std")]
-impl error::Error for Error {
-    fn source(&self) -> Option<&(dyn error::Error + 'static)> {
+impl core::error::Error for Error {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
         match self.0.code {
+            #[cfg(feature = "std")]
             ErrorCode::Io(ref err) => Some(err),
             _ => None,
         }
@@ -313,6 +317,12 @@ pub(crate) enum ErrorCode {
     ArraySizeLimitExceeded,
     MapSizeLimitExceeded,
     IndefiniteIterationLimitExceeded,
+    BytesLenLimitExceeded,
+    TotalInputLimitExceeded,
+    ElementBudgetExceeded,
+    IndefiniteLengthForbidden,
+    NonMinimalEncoding,
+    NonShortestFloat,
 }
 
 impl fmt::Display for ErrorCode {
@@ -345,6 +355,12 @@ impl fmt::Display for ErrorCode {
             Self::IndefiniteIterationLimitExceeded => {
                 f.write_str("indefinite-length iteration limit exceeded")
             }
+            Self::BytesLenLimitExceeded => f.write_str("bytes/text length limit exceeded"),
+            Self::TotalInputLimitExceeded => f.write_str("total input limit exceeded"),
+            Self::ElementBudgetExceeded => f.write_str("total element limit exceeded"),
+            Self::IndefiniteLengthForbidden => f.write_str("indefinite-length items are forbidden"),
+            Self::NonMinimalEncoding => f.write_str("non-minimal integer or length head encoding"),
+            Self::NonShortestFloat => f.write_str("non-shortest float representation"),
         }
     }
 }

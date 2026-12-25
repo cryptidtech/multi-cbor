@@ -117,9 +117,27 @@ impl<'de> de::Deserialize<'de> for Value {
             where
                 V: de::MapAccess<'de>,
             {
-                let mut values = BTreeMap::new();
+                let mut values: BTreeMap<Value, Value> = BTreeMap::new();
 
                 while let Some((key, value)) = visitor.next_entry()? {
+                    // When the canonical configuration produced this map,
+                    // keys must arrive in canonical order and only once;
+                    // anything else is a non-canonical encoding, and
+                    // overwriting entries would silently drop data.
+                    if crate::de::canonical_map_mode() {
+                        use std::cmp::Ordering;
+                        if let Some((last_key, _)) = values.last_key_value() {
+                            match last_key.cmp(&key) {
+                                Ordering::Equal => {
+                                    return Err(de::Error::custom("duplicate map key"))
+                                }
+                                Ordering::Greater => {
+                                    return Err(de::Error::custom("unsorted map key"))
+                                }
+                                Ordering::Less => {}
+                            }
+                        }
+                    }
                     values.insert(key, value);
                 }
 

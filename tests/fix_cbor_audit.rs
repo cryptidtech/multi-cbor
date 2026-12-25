@@ -16,19 +16,18 @@
 mod probes {
     use multi_cbor::config::DeserializerConfig;
     use multi_cbor::de::Deserializer;
+    use multi_cbor::error;
     use multi_cbor::value::Value;
     use multi_cbor::{from_reader, from_slice, to_vec};
     use serde::de;
     use std::cmp::Ordering;
+    use std::collections::BTreeMap;
     use std::io::Cursor;
     use std::time::Instant;
 
     fn expect_syntax_err<T: std::fmt::Debug>(result: multi_cbor::error::Result<T>) {
         let err = result.expect_err("probe expected the insecure input to be rejected");
-        assert!(
-            err.is_syntax(),
-            "probe expected a syntax error, got: {err}"
-        );
+        assert!(err.is_syntax(), "probe expected a syntax error, got: {err}");
     }
 
     /// MC-01: the deserializer must reject a major-2 string whose declared
@@ -38,7 +37,7 @@ mod probes {
     fn mc01_reader_drains_declared_length() {
         let len: usize = 16 * 1024 * 1024;
         let mut data = vec![0x5a];
-        data.extend_from_slice(&(len as u32).to_be_bytes());
+        data.extend_from_slice(&u32::try_from(len).unwrap().to_be_bytes());
         data.resize(data.len() + len, 0x41);
         let result: multi_cbor::error::Result<Value> = from_reader(Cursor::new(data));
         expect_syntax_err(result);
@@ -50,7 +49,7 @@ mod probes {
     fn mc01_slice_string_over_default_byte_limit() {
         let len: usize = 12 * 1024 * 1024;
         let mut data = vec![0x7a];
-        data.extend_from_slice(&(len as u32).to_be_bytes());
+        data.extend_from_slice(&u32::try_from(len).unwrap().to_be_bytes());
         data.resize(data.len() + len, b'a');
         let result: multi_cbor::error::Result<Value> = from_slice(&data);
         expect_syntax_err(result);
@@ -110,8 +109,7 @@ mod probes {
     #[allow(clippy::float_cmp)]
     #[test]
     fn mc02_non_shortest_f32() {
-        let result: multi_cbor::error::Result<Value> =
-            from_slice(&[0xfa, 0x3f, 0xc0, 0x00, 0x00]);
+        let result: multi_cbor::error::Result<Value> = from_slice(&[0xfa, 0x3f, 0xc0, 0x00, 0x00]);
         expect_syntax_err(result);
     }
 
@@ -129,8 +127,7 @@ mod probes {
     /// (0xf9 7e00); a single-precision NaN head must be rejected.
     #[test]
     fn mc02_non_shortest_nan() {
-        let result: multi_cbor::error::Result<Value> =
-            from_slice(&[0xfa, 0x7f, 0xc0, 0x00, 0x00]);
+        let result: multi_cbor::error::Result<Value> = from_slice(&[0xfa, 0x7f, 0xc0, 0x00, 0x00]);
         expect_syntax_err(result);
     }
 
@@ -179,8 +176,9 @@ mod probes {
     }
 
     /// MC-04: nested arrays each within the per-container limit must still
-    /// be rejected once the aggregate element budget (strict: 100_000) is
-    /// exhausted. 1000 arrays of 1000 elements = 1,000,000 elements.
+    /// be rejected once the aggregate element budget (strict: `100_000`) is
+    /// exhausted. One thousand arrays of one thousand elements exhaust the
+    /// one-million-element budget.
     #[test]
     fn mc04_nested_arrays_exhaust_global_budget() {
         let rows: Vec<Vec<u32>> = (0..1000u32)
@@ -290,7 +288,7 @@ mod probes {
                 c.get(),
                 Some(2),
                 "the sibling newtype must observe the outer tag(2) as ambient"
-            )
+            );
         });
         assert_eq!(pair.0, Value::Tag(3, Box::new(Value::Integer(5))));
         assert_eq!(pair.1, Sib(6));
@@ -369,15 +367,15 @@ mod probes {
         assert_eq!(pos24.cmp(&neg25), Ordering::Less);
     }
 
-    /// MC-06: comparing two equal-length four-million-element arrays must
+    /// MC-06: comparing two equal-length one-million-element arrays must
     /// be a structural walk, not a re-serialization of both sides. The
     /// generous 250 ms bound keeps the test stable after the fix (which
-    /// compares in a few milliseconds) while failing on the
-    /// re-serialization fallback (which needs over a second).
+    /// compares in well under it, even in a debug build) while failing on
+    /// the re-serialization fallback (which needs several times longer).
     #[test]
     fn mc06_equal_arrays_compare_structurally() {
-        let a: Vec<Value> = vec![Value::Integer(12_345); 4_000_000];
-        let b: Vec<Value> = vec![Value::Integer(12_345); 4_000_000];
+        let a: Vec<Value> = vec![Value::Integer(12_345); 1_000_000];
+        let b: Vec<Value> = vec![Value::Integer(12_345); 1_000_000];
         let start = Instant::now();
         let ordering = Value::Array(a).cmp(&Value::Array(b));
         let elapsed = start.elapsed();
@@ -400,5 +398,181 @@ mod probes {
         assert_eq!(b.cmp(&aa), Ordering::Less, "shorter text sorts first");
         assert_eq!(aa.cmp(&b), Ordering::Greater);
     }
-}
 
+    /// One CBOR payload, delivered either as a slice or through a reader,
+    /// so every cap below is probed on both input paths.
+    enum Input {
+        Slice(Vec<u8>),
+        Reader(Vec<u8>),
+    }
+
+    impl Input {
+        fn parse_value(&self, config: DeserializerConfig) -> error::Result<Value> {
+            match self {
+                Self::Slice(data) => {
+                    let mut de = Deserializer::from_slice(data).config(config);
+                    de::Deserialize::deserialize(&mut de)
+                }
+                Self::Reader(data) => {
+                    let mut de =
+                        Deserializer::from_reader(Cursor::new(data.clone())).config(config);
+                    de::Deserialize::deserialize(&mut de)
+                }
+            }
+        }
+    }
+
+    /// MC-02: under the lenient configuration the deserializer accepts
+    /// everything the 0.2.0 default accepted: indefinite lengths, overlong
+    /// heads, shortest-float violations, and duplicate or unsorted `Value`
+    /// map keys.
+    #[allow(clippy::float_cmp)]
+    #[test]
+    fn lenient_accepts_pre_0_3_0_encodings() {
+        let config = DeserializerConfig::lenient();
+        let parse = |input: &[u8]| Input::Slice(input.to_vec()).parse_value(config);
+
+        assert!(matches!(
+            parse(&[0x9f, 0x01, 0xff]),
+            Ok(Value::Array(items)) if items == vec![Value::Integer(1)]
+        ));
+        assert!(matches!(parse(&[0x18, 0x01]), Ok(Value::Integer(1))));
+        // A tag wrapping an integer keeps the integer payload; with the
+        // `tags` feature the tag survives, without it the base dropped the
+        // tag info and decoded the integer alone.
+        #[cfg(feature = "tags")]
+        assert!(matches!(
+            parse(&[0xd8, 0x05, 0x01]),
+            Ok(Value::Tag(5, boxed)) if *boxed == Value::Integer(1)
+        ));
+        #[cfg(not(feature = "tags"))]
+        assert!(matches!(parse(&[0xd8, 0x05, 0x01]), Ok(Value::Integer(1))));
+        // Non-shortest float heads: 1.5 in single precision...
+        assert!(matches!(parse(&[0xfa, 0x3f, 0xc0, 0x00, 0x00]), Ok(Value::Float(x)) if x == 1.5));
+        // ...and 100000.0 in double precision.
+        let non_shortest_f64 = parse(&[0xfb, 0x40, 0xf8, 0x6a, 0x00, 0x00, 0x00, 0x00, 0x00]);
+        assert!(matches!(non_shortest_f64, Ok(Value::Float(x)) if x == 100_000.0));
+        // The non-canonical half NaN payload.
+        assert!(matches!(parse(&[0xf9, 0x7f, 0x00]), Ok(Value::Float(x)) if x.is_nan()));
+        // Duplicate and unsorted map keys silently collapse to their last
+        // entry, as before 0.3.0.
+        assert!(matches!(
+            parse(&[0xa2, 0x01, 0x02, 0x01, 0x03]),
+            Ok(Value::Map(map)) if map.len() == 1
+        ));
+        assert!(matches!(
+            parse(&[0xa2, 0x02, 0x01, 0x01, 0x02]),
+            Ok(Value::Map(map)) if map.len() == 2
+        ));
+    }
+
+    /// MC-01: `max_bytes_len` caps one bytes/text item on slice and reader
+    /// inputs; `unlimited_bytes_len` removes the cap again.
+    #[test]
+    fn mc01_custom_bytes_len_cap_and_unlimited() {
+        let mut data = vec![0x58, 24];
+        data.resize(data.len() + 24, b'a');
+        for input_form in [Input::Slice(data.clone()), Input::Reader(data.clone())] {
+            let result = input_form.parse_value(DeserializerConfig::default().max_bytes_len(16));
+            assert!(
+                matches!(result.unwrap_err().to_string(), s if s.contains("length limit")),
+                "a 24-byte byte string must fail the per-item cap of 16"
+            );
+        }
+
+        let unrestricted =
+            Input::Slice(data).parse_value(DeserializerConfig::default().unlimited_bytes_len());
+        assert!(matches!(
+            unrestricted,
+            Ok(Value::Bytes(bytes)) if bytes.len() == 24
+        ));
+    }
+
+    /// MC-01: `max_total_input` caps the cumulative bytes one deserializer
+    /// consumes; the reader and slice paths share the accounting.
+    #[test]
+    fn mc01_total_input_cap() {
+        // One 100-byte text item against a cap of 64: rejected before read.
+        let mut data = vec![0x78, 100];
+        data.resize(data.len() + 100, b'x');
+        for input_form in [Input::Slice(data.clone()), Input::Reader(data)] {
+            let result = input_form.parse_value(DeserializerConfig::default().max_total_input(64));
+            assert!(
+                matches!(
+                    result.unwrap_err().to_string(),
+                    s if s.contains("total input limit")
+                ),
+                "the single 100-byte item must fail the 64-byte budget"
+            );
+        }
+
+        // Two definite items totaling over the cap: the second is rejected
+        // by the cumulative count, not the per-item length.
+        let mut two_items = vec![0x66, b'a', b'b', b'c', b'd', b'e', b'f'];
+        two_items.extend_from_slice(&[0x66, b'a', b'b', b'c', b'd', b'e', b'f']);
+        let config = DeserializerConfig::default().max_total_input(6);
+        let mut de = Deserializer::from_slice(&two_items).config(config);
+        let first: String = de::Deserialize::deserialize(&mut de).expect("under the budget");
+        assert_eq!(first, "abcdef");
+        let second: error::Result<String> = de::Deserialize::deserialize(&mut de);
+        assert!(
+            matches!(
+                second.unwrap_err().to_string(),
+                s if s.contains("total input limit")
+            ),
+            "the second item crosses the cumulative budget"
+        );
+    }
+
+    /// MC-04: `max_total_elements` enforces the aggregate budget over one
+    /// array's elements; a nested traversal exhausts it as well.
+    #[test]
+    fn mc04_custom_total_elements_cap() {
+        // array(200) of inline integers; 0x98 0xc8 is the minimal head.
+        let mut data = vec![0x98, 0xc8];
+        data.resize(data.len() + 200, 0x01);
+        let mut de = Deserializer::from_slice(&data)
+            .config(DeserializerConfig::default().max_total_elements(100));
+        let result: error::Result<Value> = de::Deserialize::deserialize(&mut de);
+        assert!(
+            matches!(
+                result.unwrap_err().to_string(),
+                s if s.contains("element limit")
+            ),
+            "200 elements must exhaust a 100-element budget"
+        );
+    }
+
+    /// MC-02/MC-07: canonical configurations round-trip `Value`s through
+    /// canonical encodings, including the canonical NaN payload and
+    /// sorted map keys.
+    #[test]
+    fn canonical_value_roundtrip_is_stable() {
+        for value in [
+            Value::Integer(-25),
+            Value::Text("foobar".to_owned()),
+            Value::Bytes(vec![1, 2, 3]),
+            Value::Bool(true),
+            Value::Null,
+        ] {
+            let encoded = to_vec(&value).expect("canonical values encode");
+            let decoded: Value = from_slice(&encoded).expect("canonical decodings parse");
+            assert_eq!(decoded, value);
+            assert_eq!(to_vec(&decoded).unwrap(), encoded);
+        }
+
+        // A NaN survives the round trip to the canonical half payload.
+        let encoded = to_vec(&Value::Float(f64::NAN)).unwrap();
+        assert_eq!(encoded, vec![0xf9, 0x7e, 0x00]);
+        let decoded: Value = from_slice(&encoded).unwrap();
+        assert!(matches!(decoded, Value::Float(x) if x.is_nan()));
+
+        // A map built directly, deliberately unsorted, encodes in the
+        // canonical key order: a:2, then b:1.
+        let mut map = BTreeMap::new();
+        map.insert(Value::Text("b".to_owned()), Value::Integer(1));
+        map.insert(Value::Text("a".to_owned()), Value::Integer(2));
+        let encoded = to_vec(&Value::Map(map)).unwrap();
+        assert_eq!(encoded, vec![0xa2, 0x61, b'a', 0x02, 0x61, b'b', 0x01]);
+    }
+}

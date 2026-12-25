@@ -7,27 +7,30 @@ use serde::de::{
 use serde::forward_to_deserialize_any;
 use serde::ser::{Serialize, Serializer};
 
-/// RAII guard that automatically cleans up tag state when dropped.
+/// RAII guard for the ambient CBOR tag.
 ///
-/// This ensures that tag state is properly cleaned up even if an error occurs.
+/// Sets the current tag and restores the tag that was ambient before it
+/// when dropped, so tag state is properly unwound even if an error occurs
+/// or a nested tag completes.
 #[cfg(feature = "tags")]
 pub(crate) struct TagGuard {
-    _private: (),
+    restore: Option<u64>,
 }
 
 #[cfg(feature = "tags")]
 impl TagGuard {
     /// Creates a new tag guard and sets the current tag.
     pub(crate) fn new(tag: Option<u64>) -> Self {
+        let restore = get_tag();
         set_tag_internal(tag);
-        Self { _private: () }
+        Self { restore }
     }
 }
 
 #[cfg(feature = "tags")]
 impl Drop for TagGuard {
     fn drop(&mut self) {
-        set_tag_internal(None);
+        set_tag_internal(self.restore);
     }
 }
 

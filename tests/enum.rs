@@ -31,9 +31,11 @@ mod std_tests {
     #![allow(clippy::similar_names)] // _s (serialized) vs _ds (deserialized) pairs are intentional
     use std::collections::BTreeMap;
 
+    use multi_cbor::config::DeserializerConfig;
     use multi_cbor::ser::{IoWrite, Serializer};
     use multi_cbor::value::Value;
-    use multi_cbor::{from_slice, to_vec};
+    use multi_cbor::{from_slice, to_vec, Deserializer};
+    use serde::de as serde_de;
 
     pub fn to_vec_legacy<T>(value: &T) -> multi_cbor::Result<Vec<u8>>
     where
@@ -138,7 +140,10 @@ mod std_tests {
     #[test]
     fn test_variable_length_array() {
         let slice = b"\x9F\x67\x72\x65\x71\x75\x69\x72\x65\xFF";
-        let value: Vec<Foo> = from_slice(slice).unwrap();
+        // Indefinite lengths are non-canonical; parse in lenient mode.
+        let mut deserializer =
+            Deserializer::from_slice(slice).config(DeserializerConfig::lenient());
+        let value: Vec<Foo> = serde_de::Deserialize::deserialize(&mut deserializer).unwrap();
         assert_eq!(value, [Foo::Require]);
     }
 

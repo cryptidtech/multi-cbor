@@ -95,10 +95,12 @@ path = "tests/dos_protection.rs"
 [[example]]
 name = "tags"
 path = "examples/tags.rs"
+required-features = ["std"]
 
 [[example]]
 name = "readme"
 path = "examples/readme.rs"
+required-features = ["std"]
 
 [lints.clippy]
 pedantic = { level = "warn", priority = -1 }

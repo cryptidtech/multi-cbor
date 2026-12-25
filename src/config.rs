@@ -25,6 +25,14 @@ pub struct DeserializerConfig {
     max_recursion_depth: u8,
     /// Maximum number of iterations for indefinite-length structures
     max_indefinite_iterations: Option<usize>,
+    /// Maximum length in bytes of a single `bytes` or `text` item
+    max_bytes_len: Option<usize>,
+    /// Maximum total input in bytes consumed by one deserializer
+    max_total_input: Option<usize>,
+    /// Maximum aggregate number of elements across all arrays and maps
+    max_total_elements: Option<usize>,
+    /// Whether only canonical (RFC 8949 Appendix II) encodings are accepted
+    canonical: bool,
 }
 
 impl Default for DeserializerConfig {
@@ -35,12 +43,20 @@ impl Default for DeserializerConfig {
     /// - Max map size: 100,000 key-value pairs
     /// - Max recursion depth: 128 levels
     /// - Max indefinite iterations: 100,000
+    /// - Max bytes/text length: 8 MiB
+    /// - Max total input: 64 MiB
+    /// - Max total elements: 10,000,000
+    /// - Canonical (strict RFC 8949) encodings only
     fn default() -> Self {
         Self {
             max_array_size: Some(100_000),
             max_map_size: Some(100_000),
             max_recursion_depth: 128,
             max_indefinite_iterations: Some(100_000),
+            max_bytes_len: Some(8 * 1024 * 1024),
+            max_total_input: Some(64 * 1024 * 1024),
+            max_total_elements: Some(10_000_000),
+            canonical: true,
         }
     }
 }
@@ -57,6 +73,10 @@ impl DeserializerConfig {
             max_map_size: None,
             max_recursion_depth: 255,
             max_indefinite_iterations: None,
+            max_bytes_len: None,
+            max_total_input: None,
+            max_total_elements: None,
+            canonical: true,
         }
     }
 
@@ -67,6 +87,10 @@ impl DeserializerConfig {
     /// - Max map size: 1,000 key-value pairs
     /// - Max recursion depth: 32 levels
     /// - Max indefinite iterations: 1,000
+    /// - Max bytes/text length: 1 MiB
+    /// - Max total input: 8 MiB
+    /// - Max total elements: 100,000
+    /// - Canonical (strict RFC 8949) encodings only
     #[must_use]
     pub const fn strict() -> Self {
         Self {
@@ -74,6 +98,32 @@ impl DeserializerConfig {
             max_map_size: Some(1_000),
             max_recursion_depth: 32,
             max_indefinite_iterations: Some(1_000),
+            max_bytes_len: Some(1024 * 1024),
+            max_total_input: Some(8 * 1024 * 1024),
+            max_total_elements: Some(100_000),
+            canonical: true,
+        }
+    }
+
+    /// Creates a configuration matching the 0.2.0 default deserializer
+    /// behavior: per-container limits are those of the 0.2.0 default
+    /// configuration, no input or element budget caps are applied, and
+    /// non-canonical encodings (overlong heads, indefinite lengths,
+    /// non-shortest floats, duplicate or unsorted map keys) are accepted.
+    ///
+    /// Use this to restore compatibility when reading input produced by
+    /// implementations that do not emit canonical CBOR.
+    #[must_use]
+    pub const fn lenient() -> Self {
+        Self {
+            max_array_size: Some(100_000),
+            max_map_size: Some(100_000),
+            max_recursion_depth: 128,
+            max_indefinite_iterations: Some(100_000),
+            max_bytes_len: None,
+            max_total_input: None,
+            max_total_elements: None,
+            canonical: false,
         }
     }
 
@@ -135,6 +185,66 @@ impl DeserializerConfig {
         self
     }
 
+    /// Sets the maximum length in bytes of a single `bytes` or `text` item.
+    ///
+    /// This prevents a single declared length from steering the deserializer
+    /// into allocating or reading attacker-chosen amounts of data.
+    #[must_use]
+    pub const fn max_bytes_len(mut self, limit: usize) -> Self {
+        self.max_bytes_len = Some(limit);
+        self
+    }
+
+    /// Removes the limit on the length of one `bytes` or `text` item (use with caution).
+    #[must_use]
+    pub const fn unlimited_bytes_len(mut self) -> Self {
+        self.max_bytes_len = None;
+        self
+    }
+
+    /// Sets the maximum total input in bytes consumed by one deserializer
+    /// across all item reads.
+    #[must_use]
+    pub const fn max_total_input(mut self, limit: usize) -> Self {
+        self.max_total_input = Some(limit);
+        self
+    }
+
+    /// Removes the limit on the total input consumed (use with caution).
+    #[must_use]
+    pub const fn unlimited_total_input(mut self) -> Self {
+        self.max_total_input = None;
+        self
+    }
+
+    /// Sets the maximum aggregate number of elements across all arrays and
+    /// maps of one deserializer.
+    #[must_use]
+    pub const fn max_total_elements(mut self, limit: usize) -> Self {
+        self.max_total_elements = Some(limit);
+        self
+    }
+
+    /// Removes the aggregate element budget (use with caution).
+    #[must_use]
+    pub const fn unlimited_total_elements(mut self) -> Self {
+        self.max_total_elements = None;
+        self
+    }
+
+    /// Sets whether the deserializer accepts only canonical encodings
+    /// (RFC 8949 Appendix II): minimal integer, length, and tag heads,
+    /// definite lengths, shortest float representations, and, for `Value`
+    /// targets, duplicate-free map keys in canonical order.
+    ///
+    /// Default: `true`. Set to `false` to restore the pre-0.3.0 behavior,
+    /// or use [`DeserializerConfig::lenient`].
+    #[must_use]
+    pub const fn canonical(mut self, canonical: bool) -> Self {
+        self.canonical = canonical;
+        self
+    }
+
     /// Returns the maximum array size limit.
     #[must_use]
     pub const fn get_max_array_size(&self) -> Option<usize> {
@@ -158,6 +268,30 @@ impl DeserializerConfig {
     pub const fn get_max_indefinite_iterations(&self) -> Option<usize> {
         self.max_indefinite_iterations
     }
+
+    /// Returns the maximum length of one `bytes` or `text` item.
+    #[must_use]
+    pub const fn get_max_bytes_len(&self) -> Option<usize> {
+        self.max_bytes_len
+    }
+
+    /// Returns the maximum total input limit.
+    #[must_use]
+    pub const fn get_max_total_input(&self) -> Option<usize> {
+        self.max_total_input
+    }
+
+    /// Returns the maximum aggregate element budget.
+    #[must_use]
+    pub const fn get_max_total_elements(&self) -> Option<usize> {
+        self.max_total_elements
+    }
+
+    /// Returns whether only canonical encodings are accepted.
+    #[must_use]
+    pub const fn get_canonical(&self) -> bool {
+        self.canonical
+    }
 }
 
 #[cfg(test)]
@@ -171,6 +305,10 @@ mod tests {
         assert_eq!(config.get_max_map_size(), Some(100_000));
         assert_eq!(config.get_max_recursion_depth(), 128);
         assert_eq!(config.get_max_indefinite_iterations(), Some(100_000));
+        assert_eq!(config.get_max_bytes_len(), Some(8 * 1024 * 1024));
+        assert_eq!(config.get_max_total_input(), Some(64 * 1024 * 1024));
+        assert_eq!(config.get_max_total_elements(), Some(10_000_000));
+        assert!(config.get_canonical());
     }
 
     #[test]
@@ -180,6 +318,10 @@ mod tests {
         assert_eq!(config.get_max_map_size(), None);
         assert_eq!(config.get_max_recursion_depth(), 255);
         assert_eq!(config.get_max_indefinite_iterations(), None);
+        assert_eq!(config.get_max_bytes_len(), None);
+        assert_eq!(config.get_max_total_input(), None);
+        assert_eq!(config.get_max_total_elements(), None);
+        assert!(config.get_canonical());
     }
 
     #[test]
@@ -189,6 +331,23 @@ mod tests {
         assert_eq!(config.get_max_map_size(), Some(1_000));
         assert_eq!(config.get_max_recursion_depth(), 32);
         assert_eq!(config.get_max_indefinite_iterations(), Some(1_000));
+        assert_eq!(config.get_max_bytes_len(), Some(1024 * 1024));
+        assert_eq!(config.get_max_total_input(), Some(8 * 1024 * 1024));
+        assert_eq!(config.get_max_total_elements(), Some(100_000));
+        assert!(config.get_canonical());
+    }
+
+    #[test]
+    fn test_lenient_config_matches_0_2_0_default() {
+        let config = DeserializerConfig::lenient();
+        assert_eq!(config.get_max_array_size(), Some(100_000));
+        assert_eq!(config.get_max_map_size(), Some(100_000));
+        assert_eq!(config.get_max_recursion_depth(), 128);
+        assert_eq!(config.get_max_indefinite_iterations(), Some(100_000));
+        assert_eq!(config.get_max_bytes_len(), None);
+        assert_eq!(config.get_max_total_input(), None);
+        assert_eq!(config.get_max_total_elements(), None);
+        assert!(!config.get_canonical());
     }
 
     #[test]
@@ -206,14 +365,34 @@ mod tests {
     }
 
     #[test]
+    fn test_new_custom_config() {
+        let config = DeserializerConfig::default()
+            .max_bytes_len(4096)
+            .max_total_input(65_536)
+            .max_total_elements(1_024)
+            .canonical(false);
+
+        assert_eq!(config.get_max_bytes_len(), Some(4096));
+        assert_eq!(config.get_max_total_input(), Some(65_536));
+        assert_eq!(config.get_max_total_elements(), Some(1_024));
+        assert!(!config.get_canonical());
+    }
+
+    #[test]
     fn test_unlimited_modifications() {
         let config = DeserializerConfig::default()
             .unlimited_array_size()
             .unlimited_map_size()
-            .unlimited_indefinite_iterations();
+            .unlimited_indefinite_iterations()
+            .unlimited_bytes_len()
+            .unlimited_total_input()
+            .unlimited_total_elements();
 
         assert_eq!(config.get_max_array_size(), None);
         assert_eq!(config.get_max_map_size(), None);
         assert_eq!(config.get_max_indefinite_iterations(), None);
+        assert_eq!(config.get_max_bytes_len(), None);
+        assert_eq!(config.get_max_total_input(), None);
+        assert_eq!(config.get_max_total_elements(), None);
     }
 }
