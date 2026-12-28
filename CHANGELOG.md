@@ -13,6 +13,13 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 - Added the `Audit` workflow (`cargo audit` and `cargo deny check advisories bans sources`) on a weekly cron, the `Fuzz` workflow with the `fuzz_from_slice` and `fuzz_from_reader` targets on a weekly cron, the `alloc`-only test target, and Dependabot updates for the pinned GitHub Actions.
 
+## [0.3.1] - 2026-12-27
+
+### CI
+
+- Updated the pinned `actions/checkout` GitHub Action from 4.4.0 to 7.0.1 (PR #9).
+- Updated the pinned `dtolnay/rust-toolchain` GitHub Action to `e3de266d830a87de7ef0d2a8fd0427848d6e58f1` (PR #10).
+
 ## [0.3.0] - 2026-12-24
 
 ### Security
