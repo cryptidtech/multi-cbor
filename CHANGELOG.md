@@ -13,6 +13,25 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 - Added the `Audit` workflow (`cargo audit` and `cargo deny check advisories bans sources`) on a weekly cron, the `Fuzz` workflow with the `fuzz_from_slice` and `fuzz_from_reader` targets on a weekly cron, the `alloc`-only test target, and Dependabot updates for the pinned GitHub Actions.
 
+## [0.3.2] - 2026-12-30
+
+### Security
+
+- X4: the CI toolchains are pinned explicitly. The MSRV job states
+  `toolchain: 1.99.1` on the action snapshot, runs `cargo +1.99.1
+  check`, and prints `rustc +1.99.1 --version`; the fuzz job states
+  `toolchain: nightly`.
+- XC-16: the audit workflow adds the license gate, running `cargo deny
+  check advisories bans licenses sources` on the weekly cron.
+- XC-15: the manifest lints forbid `unsafe` code
+  (`unsafe_code = "forbid"`).
+- XC-11: SECURITY.md documents the CI trust model: the self-hosted
+  runners execute code from branches of this repository, forked pull
+  requests do not run, and the maintainers accept this risk.
+- XC-14: the root and `fuzz/` lockfiles are committed, so the resolved
+  dependency versions ride the repository and CI audits the exact
+  versions the builds use.
+
 ## [0.3.1] - 2026-12-27
 
 ### CI
