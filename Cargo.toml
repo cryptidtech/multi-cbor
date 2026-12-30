@@ -1,6 +1,6 @@
 [package]
 name = "multi-cbor"
-version = "0.3.1"
+version = "0.3.2"
 authors = [
     "Pyfisch <pyfisch@posteo.org>",
     "Steven Fackler <sfackler@gmail.com>",
@@ -111,4 +111,4 @@ cargo = { level = "warn", priority = -1 }
 multiple_crate_versions = { level = "allow", priority = 1 }
 
 [lints.rust]
-unsafe_code = "deny"
+unsafe_code = "forbid"
